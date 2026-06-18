@@ -1,0 +1,153 @@
+---
+title: "2026 FIFA World Cup: Country statistics and visualizations"
+author: "Auto-generated"
+output:
+  md_document:
+    variant: gfm
+    toc: true
+    code_folding: hide
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5)
+library(tidyverse)
+library(rvest)
+library(xml2)
+library(countrycode)
+library(WDI)
+library(rnaturalearth)
+library(sf)
+```
+
+# Overview
+
+This R Markdown file shows how to:
+
+1. Scrape a list of qualified teams (or participating teams) for the 2026 FIFA World Cup from Wikipedia.
+2. Enrich that list with country metadata (ISO codes) and population from the World Bank.
+3. Produce a table of statistics and two visualizations:
+   - A bar chart of population for participating countries.
+   - A world map colored by population for participating countries.
+
+The script is written to be robust if Wikipedia's HTML changes slightly: it searches for a table caption containing "Qualified teams" and uses a sensible fallback (the hosts) if no full table is found.
+
+# 1. Get the list of participating / qualified teams from Wikipedia
+
+```{r get-teams}
+wiki_url <- "https://en.wikipedia.org/wiki/2026_FIFA_World_Cup"
+page <- read_html(wiki_url)
+
+# Try to find a table with caption "Qualified teams" or similar
+tables <- page %>% html_nodes("table.wikitable")
+
+get_caption_text <- function(tbl) {
+  cap <- tbl %>% html_node("caption")
+  if (is.null(cap)) return("")
+  cap %>% html_text(trim = TRUE)
+}
+
+captions <- map_chr(tables, get_caption_text)
+idx <- which(str_detect(captions, regex("Qualified team", ignore_case = TRUE)))
+
+if (length(idx) >= 1) {
+  teams_tbl <- tables[[idx[1]]] %>% html_table(fill = TRUE)
+  # normalize column names and choose best columns
+  teams_df <- teams_tbl %>% as_tibble()
+} else {
+  # Fallback: use the hosts from the page (USA, Canada, Mexico)
+  message("Could not find a 'Qualified teams' table on the page; using hosts as a fallback.")
+  teams_df <- tibble(Country = c("United States","Canada","Mexico"), Confederation = c("CONCACAF","CONCACAF","CONCACAF"), Qualified = c("Host","Host","Host"))
+}
+
+# Attempt to standardize a country column name
+country_col <- names(teams_df)[str_detect(names(teams_df), regex("country|team|nation", ignore_case = TRUE))][1]
+if (is.null(country_col) || is.na(country_col)) country_col <- names(teams_df)[1]
+
+teams_clean <- teams_df %>% rename(Country = !!sym(country_col)) %>% 
+  mutate(Country = str_replace_all(Country, "\n.*$", "")) %>% 
+  select(Country, everything()) %>% 
+  distinct(Country, .keep_all = TRUE)
+
+teams_clean
+```
+
+# 2. Enrich with ISO codes and population
+
+```{r enrich}
+# Use countrycode to get ISO3 (for mapping) and iso2c for WDI
+teams_enriched <- teams_clean %>%
+  mutate(
+    iso3c = countrycode(Country, origin = 'country.name', destination = 'iso3c'),
+    iso2c = countrycode(Country, origin = 'country.name', destination = 'iso2c'),
+    wb_country = countrycode(Country, origin = 'country.name', destination = 'wb')
+  )
+
+# Get population for the latest available year using WDI
+iso2_codes <- teams_enriched$iso2c %>% unique() %>% na.omit()
+if (length(iso2_codes) > 0) {
+  pop_raw <- WDI(country = iso2_codes, indicator = 'SP.POP.TOTL', extra = FALSE, latest = 1)
+  pop_clean <- pop_raw %>% select(iso2c = country, year, SP.POP.TOTL)
+  teams_enriched <- teams_enriched %>% left_join(pop_clean, by = 'iso2c') %>% rename(population = SP.POP.TOTL, pop_year = year)
+} else {
+  teams_enriched <- teams_enriched %>% mutate(population = NA_real_, pop_year = NA)
+}
+
+teams_enriched
+```
+
+# 3. Produce a table of statistics
+
+```{r table, results='asis'}
+# A nice table with ranked population (if available)
+stats_tbl <- teams_enriched %>% 
+  select(Country, Confederation = matches("Confederation|Confed|Region", ignore_case = TRUE, value = TRUE, simplify = TRUE) %>% first(), iso3c, population, pop_year) %>% 
+  relocate(Country) %>% 
+  arrange(desc(population))
+
+# Print as a tibble (knitr will format in the md output)
+stats_tbl
+```
+
+# 4. Bar chart: Population of participating countries
+
+```{r barchart, fig.cap='Population of participating countries (latest available year)'}
+if (!all(is.na(stats_tbl$population))) {
+  p1 <- stats_tbl %>% filter(!is.na(population)) %>% 
+    mutate(Country = fct_reorder(Country, population)) %>% 
+    ggplot(aes(x = Country, y = population / 1e6, fill = population)) +
+    geom_col() +
+    coord_flip() +
+    scale_y_continuous(name = "Population (millions)") +
+    labs(title = "Population of 2026 World Cup participating countries", x = NULL) +
+    theme_minimal() + theme(legend.position = 'none')
+  print(p1)
+  ggsave(filename = "analyses/figures/population_barchart.png", plot = p1, width = 8, height = 6)
+} else {
+  message('No population data available to plot barchart.')
+}
+```
+
+# 5. World map colored by population
+
+```{r worldmap, fig.cap='World map colored by population of participating countries'}
+if (!all(is.na(teams_enriched$iso3c))) {
+  world <- ne_countries(scale = "medium", returnclass = "sf")
+  map_df <- world %>% select(iso_a3 = iso_a3, geometry) %>% left_join(teams_enriched %>% select(iso3c, population), by = c('iso_a3' = 'iso3c'))
+  m <- ggplot(map_df) +
+    geom_sf(aes(fill = population), color = "grey40", size = 0.1) +
+    scale_fill_viridis_c(option = "plasma", na.value = "#EEEEEE", trans = 'sqrt', labels = scales::comma) +
+    labs(fill = "Population", title = "Population of participating countries (shaded)") +
+    theme_minimal()
+  print(m)
+  ggsave(filename = "analyses/figures/world_map_population.png", plot = m, width = 10, height = 6)
+} else {
+  message('No ISO3 codes available; cannot render world map.')
+}
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```
